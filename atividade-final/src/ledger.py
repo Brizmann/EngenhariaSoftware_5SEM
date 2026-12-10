@@ -1,8 +1,10 @@
-"""Despesas, estratégias de benefício e controle do limite mensal em memória."""
+"""Modelo e regras de negócio, separados da persistência."""
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from typing import Protocol
 
 from .strategies import DiscountStrategy, NoDiscountStrategy
 
@@ -42,16 +44,26 @@ class Entry:
             raise ValueError("Informe uma data válida, sem horário")
 
 
+class LedgerRepository(Protocol):
+    """Contrato de persistência usado pelo domínio, sem dependência de SQL."""
+
+    def transaction(self) -> AbstractContextManager[None]: ...
+    def add(self, entry: Entry) -> None: ...
+    def list_entries(self) -> tuple[Entry, ...]: ...
+    def monthly_total(self, month: date) -> Decimal: ...
+
+
 class AccountLedger:
     """Guarda despesas e impede que o total bruto ultrapasse o limite mensal."""
 
     def __init__(
         self,
+        repository: LedgerRepository,
         monthly_limit: Decimal | str | int = "1000.00",
         strategy: DiscountStrategy | None = None,
     ) -> None:
         self._monthly_limit = _validate_amount(monthly_limit)
-        self._entries: list[Entry] = []
+        self._repository = repository
         self._strategy = strategy if strategy is not None else NoDiscountStrategy()
 
     def set_strategy(self, strategy: DiscountStrategy) -> None:
@@ -64,30 +76,25 @@ class AccountLedger:
 
     @property
     def entries(self) -> tuple[Entry, ...]:
-        # Uma tupla impede que a lista interna seja alterada fora de add_entry.
-        return tuple(self._entries)
+        with self._repository.transaction():
+            return self._repository.list_entries()
 
     def monthly_total(self, month: date) -> Decimal:
         """Soma as despesas do mesmo mês e ano da data informada."""
         if type(month) is not date:
             raise ValueError("Informe uma data válida, sem horário")
-        return sum(
-            (
-                entry.amount
-                for entry in self._entries
-                if entry.occurred_on.year == month.year
-                and entry.occurred_on.month == month.month
-            ),
-            Decimal("0.00"),
-        )
+        with self._repository.transaction():
+            return self._repository.monthly_total(month)
 
     def add_entry(self, entry: Entry) -> Entry:
         """Valida o limite bruto e retorna a despesa registrada com seu cashback."""
         if not isinstance(entry, Entry):
             raise ValueError("Informe uma instância de Entry")
-        if self.monthly_total(entry.occurred_on) + entry.amount > self.monthly_limit:
-            raise ValueError("A despesa ultrapassa o limite mensal")
-        # Entry é imutável: a cópia registra o benefício calculado neste momento.
-        registered_entry = replace(entry, cashback=self._strategy.calculate(entry.amount))
-        self._entries.append(registered_entry)
+        # A leitura do consumo e a escrita precisam ocorrer na mesma transação.
+        with self._repository.transaction():
+            total = self._repository.monthly_total(entry.occurred_on)
+            if total + entry.amount > self.monthly_limit:
+                raise ValueError("A despesa ultrapassa o limite mensal")
+            registered_entry = replace(entry, cashback=self._strategy.calculate(entry.amount))
+            self._repository.add(registered_entry)
         return registered_entry
