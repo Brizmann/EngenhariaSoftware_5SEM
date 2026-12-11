@@ -1,6 +1,7 @@
 """Repository PostgreSQL: consultas, gravações e transações por conta."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 import os
@@ -46,6 +47,10 @@ class PostgresLedgerRepository:
                 )
             """)
             self._connection.execute("""
+                ALTER TABLE ledger_entries
+                ADD COLUMN IF NOT EXISTS is_reversed BOOLEAN NOT NULL DEFAULT FALSE
+            """)
+            self._connection.execute("""
                 CREATE INDEX IF NOT EXISTS ledger_entries_account_date
                 ON ledger_entries (account_id, occurred_on)
             """)
@@ -62,16 +67,32 @@ class PostgresLedgerRepository:
             )
             yield
 
-    def add(self, entry: Entry) -> None:
-        self._connection.execute(
+    def add(self, entry: Entry) -> Entry:
+        row = self._connection.execute(
             """INSERT INTO ledger_entries (account_id, amount, occurred_on, cashback)
-               VALUES (%s, %s, %s, %s)""",
+               VALUES (%s, %s, %s, %s) RETURNING id""",
             (self._account_id, entry.amount, entry.occurred_on, entry.cashback),
+        ).fetchone()
+        return replace(entry, id=row[0])
+
+    def get(self, entry_id: int) -> Entry | None:
+        row = self._connection.execute(
+            """SELECT amount, occurred_on, cashback, id, is_reversed
+               FROM ledger_entries WHERE account_id = %s AND id = %s""",
+            (self._account_id, entry_id),
+        ).fetchone()
+        return Entry(*row) if row else None
+
+    def mark_reversed(self, entry_id: int) -> None:
+        self._connection.execute(
+            """UPDATE ledger_entries SET is_reversed = TRUE
+               WHERE account_id = %s AND id = %s""",
+            (self._account_id, entry_id),
         )
 
     def list_entries(self) -> tuple[Entry, ...]:
         rows = self._connection.execute(
-            """SELECT amount, occurred_on, cashback FROM ledger_entries
+            """SELECT amount, occurred_on, cashback, id, is_reversed FROM ledger_entries
                WHERE account_id = %s ORDER BY id""",
             (self._account_id,),
         ).fetchall()
@@ -80,7 +101,7 @@ class PostgresLedgerRepository:
     def monthly_total(self, month: date) -> Decimal:
         row = self._connection.execute(
             """SELECT COALESCE(SUM(amount), 0) FROM ledger_entries
-               WHERE account_id = %s
+               WHERE account_id = %s AND NOT is_reversed
                  AND occurred_on >= date_trunc('month', %s::date)
                  AND occurred_on < date_trunc('month', %s::date) + INTERVAL '1 month'""",
             (self._account_id, month, month),

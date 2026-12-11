@@ -33,6 +33,8 @@ class Entry:
     amount: Decimal | str | int
     occurred_on: date
     cashback: Decimal = Decimal("0.00")
+    id: int | None = None
+    is_reversed: bool = False
 
     def __post_init__(self) -> None:
         # frozen=True exige esta forma de normalizar o valor na inicialização.
@@ -42,13 +44,19 @@ class Entry:
             raise ValueError("Cashback não pode exceder o valor da despesa")
         if type(self.occurred_on) is not date:
             raise ValueError("Informe uma data válida, sem horário")
+        if self.id is not None and (type(self.id) is not int or self.id <= 0):
+            raise ValueError("O identificador deve ser um inteiro positivo")
+        if type(self.is_reversed) is not bool:
+            raise ValueError("O estado de estorno deve ser booleano")
 
 
 class LedgerRepository(Protocol):
     """Contrato de persistência usado pelo domínio, sem dependência de SQL."""
 
     def transaction(self) -> AbstractContextManager[None]: ...
-    def add(self, entry: Entry) -> None: ...
+    def add(self, entry: Entry) -> Entry: ...
+    def get(self, entry_id: int) -> Entry | None: ...
+    def mark_reversed(self, entry_id: int) -> None: ...
     def list_entries(self) -> tuple[Entry, ...]: ...
     def monthly_total(self, month: date) -> Decimal: ...
 
@@ -80,7 +88,7 @@ class AccountLedger:
             return self._repository.list_entries()
 
     def monthly_total(self, month: date) -> Decimal:
-        """Soma as despesas do mesmo mês e ano da data informada."""
+        """Soma as despesas não estornadas do mês e ano da data informada."""
         if type(month) is not date:
             raise ValueError("Informe uma data válida, sem horário")
         with self._repository.transaction():
@@ -90,11 +98,30 @@ class AccountLedger:
         """Valida o limite bruto e retorna a despesa registrada com seu cashback."""
         if not isinstance(entry, Entry):
             raise ValueError("Informe uma instância de Entry")
+        if entry.id is not None or entry.is_reversed:
+            raise ValueError("Informe uma nova despesa, sem identificador ou estorno")
         # A leitura do consumo e a escrita precisam ocorrer na mesma transação.
         with self._repository.transaction():
             total = self._repository.monthly_total(entry.occurred_on)
             if total + entry.amount > self.monthly_limit:
                 raise ValueError("A despesa ultrapassa o limite mensal")
             registered_entry = replace(entry, cashback=self._strategy.calculate(entry.amount))
-            self._repository.add(registered_entry)
+            registered_entry = self._repository.add(registered_entry)
         return registered_entry
+
+    def reverse(self, entry_id: int) -> Entry:
+        """Estorna integralmente, preservando o registro e liberando o mês original.
+
+        O cashback gravado permanece como histórico do benefício cancelado.
+        Não se recalcula o cashback com a estratégia atual.
+        """
+        if type(entry_id) is not int or entry_id <= 0:
+            raise ValueError("O identificador deve ser um inteiro positivo")
+        with self._repository.transaction():
+            original = self._repository.get(entry_id)
+            if original is None:
+                raise ValueError("Despesa não encontrada")
+            if original.is_reversed:
+                raise ValueError("A despesa já foi estornada")
+            self._repository.mark_reversed(entry_id)
+        return replace(original, is_reversed=True)
