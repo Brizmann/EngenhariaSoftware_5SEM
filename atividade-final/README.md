@@ -1,7 +1,8 @@
 # Atividade Prática — Laboratório de Engenharia de Software
 
 **Disciplina:** Laboratório de Engenharia de Software  
-**Professor:** Prof. Juan Hassam  
+**Professor:** Prof. Juan Hassam\
+**Aluno:** Luiz Roberto Briz\
 **Data Final:** 11 de dezembro  
 **Local de Entrega:** Repositório de atividades no GitHub criado na primeira semana de aula (não subir no repositório do projeto final).
 
